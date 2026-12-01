@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>View Once Saver</title>
+<style>
+  :root { --bg:#0b0f17; --card:#131a26; --line:#222c3d; --text:#e8edf5; --mute:#8b97ab; --acc:#4f8cff; --ok:#3ddc97; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f5f7fb; --card:#ffffff; --line:#e0e5ee; --text:#141a26; --mute:#5d6a80; --acc:#2563eb; --ok:#14a870; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:0 16px 48px; }
+  header { padding:56px 0 28px; text-align:center; }
+  h1 { font-size:clamp(28px,6vw,44px); margin:0 0 10px; letter-spacing:-.02em; }
+  header p { color:var(--mute); margin:0 auto 24px; max-width:560px; }
+  .cta { display:inline-block; background:var(--acc); color:#fff; text-decoration:none; padding:12px 26px; border-radius:12px; font-weight:600; }
+  .cta[aria-disabled="true"] { opacity:.5; pointer-events:none; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin:8px 0 32px; }
+  .stat, .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; }
+  .stat b { display:block; font-size:28px; font-variant-numeric:tabular-nums; }
+  .stat span { color:var(--mute); font-size:13px; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--ok); margin-right:6px; }
+  h2 { font-size:20px; margin:32px 0 12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+  .card h3 { margin:0 0 6px; font-size:16px; }
+  .card p { margin:0; color:var(--mute); font-size:14px; }
+  ol { padding-left:20px; } li { margin:6px 0; }
+  code { background:var(--card); border:1px solid var(--line); padding:1px 6px; border-radius:6px; font-size:.9em; }
+  footer { color:var(--mute); font-size:13px; text-align:center; margin-top:40px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>WhatsApp View Once Saver</h1>
+    <p>Link your WhatsApp from Telegram and save view-once photos, videos and voice notes that are sent to you with a single reply.</p>
+    <a id="open" class="cta" href="#" aria-disabled="true">Open the Telegram bot</a>
+  </header>
+
+  <section class="stats" aria-label="Live stats">
+    <div class="stat"><b id="s-users">–</b><span>Users</span></div>
+    <div class="stat"><b id="s-linked">–</b><span>WhatsApp linked now</span></div>
+    <div class="stat"><b id="s-today">–</b><span>Saves today</span></div>
+    <div class="stat"><b id="s-total">–</b><span>Saves total</span></div>
+    <div class="stat"><b><span class="dot"></span><span id="s-up">–</span></b><span>Uptime</span></div>
+  </section>
+
+  <h2>How it works</h2>
+  <ol>
+    <li>Open the bot on Telegram and send <code>/start</code>.</li>
+    <li>Pick a slot, tap <b>Connect</b>, then link WhatsApp by QR or by phone-number code.</li>
+    <li>When someone sends you a view-once, reply to it with <code>.eww</code>.</li>
+    <li>The media arrives in your Telegram chat.</li>
+  </ol>
+
+  <h2>Slots</h2>
+  <div class="grid">
+    <div class="card"><h3>Self Saver</h3><p>Only you can trigger it, from any chat. Media is delivered to your Telegram.</p></div>
+    <div class="card"><h3>Group Bot</h3><p>Allowed numbers can save in groups, plus <code>.spam</code> <code>.big</code> <code>.pic</code> tools.</p></div>
+    <div class="card"><h3>Public Saver</h3><p>Anyone can reply <code>.eww</code> and get the media in their DM.</p></div>
+  </div>
+
+  <h2>Daily limit</h2>
+  <div class="card"><p>Every user can save up to <b id="limit">10</b> items per day. The counter resets at 12:00 AM Indian time (IST).</p></div>
+
+  <footer>Only save media that was sent to you, and respect other people's privacy. Not affiliated with WhatsApp.</footer>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const fmt = s => { const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60); return (d ? d+'d ' : '') + h + 'h ' + m + 'm'; };
+  async function load() {
+    try {
+      const r = await fetch('/api/stats', { cache: 'no-store' });
+      const s = await r.json();
+      $('s-users').textContent = s.users;
+      $('s-linked').textContent = s.linked;
+      $('s-today').textContent = s.savesToday;
+      $('s-total').textContent = s.savesTotal;
+      $('s-up').textContent = fmt(s.uptime);
+      $('limit').textContent = s.dailyLimit;
+      if (s.bot) { const a = $('open'); a.href = 'https://t.me/' + s.bot; a.removeAttribute('aria-disabled'); }
+    } catch (e) { /* server asleep, retry on next tick */ }
+  }
+  load(); setInterval(load, 15000);
+</script>
+</body>
+</html>
