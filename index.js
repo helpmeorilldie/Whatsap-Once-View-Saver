@@ -25,6 +25,7 @@ const {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   jidNormalizedUser,
   Browsers,
 } = require('@whiskeysockets/baileys');
@@ -802,9 +803,21 @@ async function pushQr(slot, qr) {
 let WA_VER = null;
 let WA_VER_AT = 0;
 async function waVersion() {
-  if (WA_VER && Date.now() - WA_VER_AT < 3600000) return WA_VER;
-  try { WA_VER = (await fetchLatestBaileysVersion()).version; WA_VER_AT = Date.now(); } catch {}
-  return WA_VER;
+  if (WA_VER && Date.now() - WA_VER_AT < 6 * 3600000) return WA_VER;
+  // prefer the revision WhatsApp Web is serving right now, fall back to the one bundled with Baileys
+  for (const fn of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
+    if (typeof fn !== 'function') continue;
+    try {
+      const r = await fn();
+      if (Array.isArray(r?.version) && r.version.length === 3) {
+        WA_VER = r.version;
+        WA_VER_AT = Date.now();
+        console.log('whatsapp version', WA_VER.join('.'));
+        return WA_VER;
+      }
+    } catch (e) { console.error('version lookup failed', e.message); }
+  }
+  return WA_VER; // last good revision, or undefined so Baileys uses its own default
 }
 
 const LAST_LINK = new Map(); // uid -> time of the last link attempt
@@ -1048,6 +1061,13 @@ function remember(slot, msg, age) {
   if (!media || !msg.key?.id) return;
   const node = { ...media.node };
   for (const f of ['jpegThumbnail', 'streamingSidecar', 'scanLengths', 'scansSidecar', 'waveform', 'midQualityFileSha256']) delete node[f];
+  // history-synced view-once messages can arrive as a bare placeholder (no key, no url): nothing can ever be fetched
+  if (!node.mediaKey || !(node.directPath || node.url)) {
+    console.log('[view-once] arrived WITHOUT media data (placeholder)', slot.key, msg.key.id);
+    slot.remember(msg.key.id, { stripped: true, ts: Date.now() });
+    return;
+  }
+  console.log('[view-once] reference saved', slot.key, msg.key.id, media.type);
   slot.remember(msg.key.id, { key: { ...msg.key }, inner: { [media.field]: node }, ts: Date.now() });
 }
 
@@ -1059,7 +1079,10 @@ async function onUpsert(slot, sock, { messages, type }) {
     const age = Date.now() / 1000 - tsOf(msg.messageTimestamp);
 
     // keep a reference to every incoming view-once (any upsert type, offline-synced 'append' included)
-    if (!key.fromMe && key.id && isViewOnce(msg.message)) remember(slot, msg, age);
+    if (!key.fromMe && key.id && isViewOnce(msg.message)) {
+      console.log('[view-once] seen', slot.key, 'upsert:', type, 'age:', Math.round(age) + 's');
+      remember(slot, msg, age);
+    }
 
     if (type !== 'notify') {
       // your own phone's messages can arrive as 'append'; accept only fresh ones
@@ -1171,6 +1194,10 @@ async function handle(slot, msg) {
 // find the media for the replied-to message and download it right now
 async function obtain(slot, chat, quoted, qid, ctx, limit) {
   const ref = slot.refs.get(qid);
+  console.log('[save]', slot.key, 'quoted id', qid, ref ? (ref.stripped ? 'placeholder only' : 'reference found') : `no reference (tracking ${slot.refs.size})`);
+  if (ref?.stripped) {
+    return { err: 'That media reached the bot as an empty placeholder (WhatsApp did not send the file), so it cannot be fetched.' };
+  }
   let inner, media, key;
   if (ref) {
     inner = ref.inner;
