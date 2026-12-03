@@ -43,6 +43,11 @@ const REF_MAX = Number(process.env.REF_MAX || 300);                 // reference
 const PENDING_TTL = 30 * 60 * 1000;                                 // undelivered items wait this long for the person to DM first
 const PENDING_PER_TARGET = 3;
 const MAX_MEDIA = Number(process.env.MAX_MEDIA_MB || 64) * 1024 * 1024;
+const PREFETCH_VO = (process.env.PREFETCH_VIEW_ONCE || '1') === '1'; // view-once is deleted by WhatsApp once opened, so it is held briefly in RAM
+const VAULT_MS = Number(process.env.VAULT_MIN || 15) * 60000;
+const VAULT_ITEMS = 8;                                              // per slot
+const VAULT_BYTES = 48 * 1024 * 1024;                               // per slot
+const VAULT_ITEM_MAX = Number(process.env.VAULT_ITEM_MB || 30) * 1024 * 1024;
 const DL_PARALLEL = Number(process.env.DL_PARALLEL || 4);           // simultaneous downloads across ALL users
 const DAILY_LIMIT = Number(process.env.DAILY_LIMIT || 10);
 const OWNER_UNLIMITED = (process.env.OWNER_UNLIMITED || '1') === '1';
@@ -599,6 +604,7 @@ class Slot {
     this.qrSig = null;
     this.qrShown = false;
     this.refs = new Map();      // messageId -> { key, inner(slim, no media), ts }  (references only, never the media itself)
+    this.vault = new Map();     // messageId -> { item, ts }  view-once media held in RAM for a few minutes only
     this.pending = new Map();   // target jid -> [{ item, ts }]  media waiting for the person to DM first
     this.inflight = new Map();  // messageId -> Promise of a running download
     this.seen = new Set();      // command message ids already handled (duplicate upserts)
@@ -618,8 +624,23 @@ class Slot {
     this.refs.set(mid, ref);
     while (this.refs.size > REF_MAX) this.refs.delete(this.refs.keys().next().value);
   }
+  vaultPut(mid, item) {
+    this.vault.delete(mid);
+    this.vault.set(mid, { item, ts: Date.now() });
+    const bytes = () => [...this.vault.values()].reduce((a, x) => a + x.item.buf.length, 0);
+    while (this.vault.size > VAULT_ITEMS || (this.vault.size > 1 && bytes() > VAULT_BYTES)) {
+      this.vault.delete(this.vault.keys().next().value);
+    }
+  }
+  vaultGet(mid) {
+    const v = this.vault.get(mid);
+    if (!v) return null;
+    if (Date.now() - v.ts > VAULT_MS) { this.vault.delete(mid); return null; }
+    return v.item;
+  }
   pendingBytes() {
     let n = 0;
+    for (const x of this.vault.values()) n += x.item.buf.length;
     for (const list of this.pending.values()) for (const x of list) n += x.item.buf.length;
     return n;
   }
@@ -628,6 +649,7 @@ class Slot {
     clearTimeout(this.linkTimer);
     clearTimeout(this.retryTimer);
     this.refs.clear();
+    this.vault.clear();
     this.pending.clear();
     this.inflight.clear();
     this.seen.clear();
@@ -661,7 +683,7 @@ function isViewOnce(m) {
   const i = unwrapAll(m);
   return Boolean(i?.imageMessage?.viewOnce || i?.videoMessage?.viewOnce || i?.audioMessage?.viewOnce);
 }
-const MEDIA = [['imageMessage', 'image'], ['videoMessage', 'video'], ['audioMessage', 'audio'], ['documentMessage', 'document']];
+const MEDIA = [['imageMessage', 'image'], ['videoMessage', 'video'], ['audioMessage', 'audio'], ['documentMessage', 'document'], ['stickerMessage', 'sticker']];
 function pickMedia(inner) {
   for (const [k, t] of MEDIA) if (inner?.[k]) return { type: t, node: inner[k], field: k };
   return null;
@@ -677,6 +699,7 @@ const contentOf = it => {
   switch (it.kind) {
     case 'image': return { image: it.buf, caption: it.caption || '', mimetype: it.mimetype };
     case 'video': return { video: it.buf, caption: it.caption || '', mimetype: it.mimetype };
+    case 'sticker': return { sticker: it.buf };
     case 'audio': return { audio: it.buf, mimetype: it.mimetype || 'audio/ogg; codecs=opus', ptt: it.ptt };
     default: return { document: it.buf, mimetype: it.mimetype, fileName: it.fileName || 'file' };
   }
@@ -760,6 +783,9 @@ async function tgMedia(uid, it, o = {}) { // uid may be any chat id, the archive
     } else if (it.kind === 'video') {
       try { await bot.sendVideo(uid, it.buf, { caption: cap }, { filename: 'video.mp4', contentType: it.mimetype || 'video/mp4' }); }
       catch (e) { console.error('sendVideo, falling back to document', e.message); await asDoc('video.mp4', 'video/mp4'); }
+    } else if (it.kind === 'sticker') {
+      try { await bot.sendSticker(uid, it.buf, {}, { filename: 'sticker.webp', contentType: 'image/webp' }); }
+      catch { await asDoc('sticker.webp', 'image/webp'); }
     } else if (it.kind === 'audio') {
       if (it.ptt) await bot.sendVoice(uid, it.buf, {}, { filename: 'voice.ogg', contentType: 'audio/ogg' });
       else await bot.sendAudio(uid, it.buf, {}, { filename: 'audio.mp3', contentType: it.mimetype || 'audio/mpeg' });
@@ -1068,7 +1094,15 @@ function remember(slot, msg, age) {
     return;
   }
   console.log('[view-once] reference saved', slot.key, msg.key.id, media.type);
-  slot.remember(msg.key.id, { key: { ...msg.key }, inner: { [media.field]: node }, ts: Date.now() });
+  const ref = { key: { ...msg.key }, inner: { [media.field]: node }, ts: Date.now() };
+  slot.remember(msg.key.id, ref);
+  // WhatsApp removes a view-once file once it has been opened, so fetch it now and hold it briefly in RAM
+  if (PREFETCH_VO && age < 900) {
+    fetchMedia(slot, ref.inner, ref.key, media, VAULT_ITEM_MAX).then(r => {
+      if (r.item && !slot.destroyed) { slot.vaultPut(ref.key.id, r.item); console.log('[view-once] held in RAM', slot.key, ref.key.id, Math.ceil(r.item.buf.length / 1024) + ' KB'); }
+      else if (!r.item) console.log('[view-once] early fetch failed', slot.key, r.error);
+    }).catch(() => {});
+  }
 }
 
 async function onUpsert(slot, sock, { messages, type }) {
@@ -1193,10 +1227,15 @@ async function handle(slot, msg) {
 
 // find the media for the replied-to message and download it right now
 async function obtain(slot, chat, quoted, qid, ctx, limit) {
+  const held = slot.vaultGet(qid);
   const ref = slot.refs.get(qid);
-  console.log('[save]', slot.key, 'quoted id', qid, ref ? (ref.stripped ? 'placeholder only' : 'reference found') : `no reference (tracking ${slot.refs.size})`);
+  console.log('[save]', slot.key, 'quoted id', qid, held ? 'held in RAM' : ref ? (ref.stripped ? 'placeholder only' : 'reference found') : `no reference (tracking ${slot.refs.size})`);
+  if (held) {
+    if (held.buf.length > limit) return { err: `Too large: file is ${Math.ceil(held.buf.length / 1048576)} MB, the limit here is ${Math.floor(limit / 1048576)} MB.` };
+    return { item: held };
+  }
   if (ref?.stripped) {
-    return { err: 'That media reached the bot as an empty placeholder (WhatsApp did not send the file), so it cannot be fetched.' };
+    return { err: 'That view-once reached the bot as an empty placeholder (WhatsApp did not send the file), so it cannot be fetched.' };
   }
   let inner, media, key;
   if (ref) {
@@ -1204,18 +1243,20 @@ async function obtain(slot, chat, quoted, qid, ctx, limit) {
     media = pickMedia(inner);
     key = ref.key;
   } else {
-    if (!isViewOnce(quoted)) return { err: 'That is not a view-once media.' };
+    // normal media (photo, video, voice note, audio, sticker, file) still carries its download data inside the reply
     inner = unwrapAll(quoted);
     media = pickMedia(inner);
     key = { remoteJid: chat, id: qid, participant: ctx.participant, fromMe: false };
   }
-  if (!media) return { err: 'Unsupported media type.' };
+  if (!media) return { err: 'Reply to a photo, video, voice note, audio, sticker or file.' };
 
   const r = await fetchMedia(slot, inner, key, media, limit);
   if (r.item) return { item: r.item };
   if (r.big) return { err: `Too large: ${r.error}.` };
   if (r.noKey && !ref) {
-    return { err: 'I did not see that media arrive (it was sent before this number was linked or while the bot was offline), so it cannot be fetched.' };
+    return { err: isViewOnce(quoted)
+      ? 'I did not see that view-once arrive (it was sent before this number was linked, or while the bot was offline), so it cannot be fetched.'
+      : 'WhatsApp did not include the file data for that message, so it cannot be fetched.' };
   }
   if (r.gone || r.noKey) return { err: 'WhatsApp no longer has that media (it was already opened or has expired).' };
   return { err: `Could not grab it (${String(r.error).slice(0, 80)}). Try once more in a moment.` };
@@ -1229,7 +1270,7 @@ async function save(slot, msg, chat, target, ctx, cmd, mirror) {
   const say = text => (mirror
     ? notice(slot.uid, `${E('warn')} ${esc(text)}`, 10)
     : waText(slot, chat, text, opts));
-  if (!quoted || !qid) return say(`${cmd} ➛ reply to a view-once media.`);
+  if (!quoted || !qid) return say(`${cmd} ➛ reply to a photo, video, voice note or file.`);
   if (!reserve(slot.uid)) return say(limitMsg());
 
   let delivered = false;
@@ -1342,7 +1383,7 @@ function cmdsText(slot) {
     row('lock', 'Default', `<code>${DEFAULT_CMD}</code>`),
     row('plus', 'Custom', `${cs.length}/${MAX_CUSTOM}`), '',
     `${E('dot')} ${esc(cs.join(' , ') || '—')}`, SEP,
-    `${E('info')} ${sc('reply to a view-once with any of these')}`,
+    `${E('info')} ${sc('reply to any media with one of these')}`,
   ].join('\n');
 }
 function cmdsPanel(slot) {
@@ -1895,12 +1936,13 @@ process.on('SIGINT', () => shutdown('SIGINT'));
     const now = Date.now();
     for (const [key, s] of [...SLOTS]) {
       for (const [mid, r] of s.refs) if (now - r.ts > REF_TTL) s.refs.delete(mid);
+      for (const [mid, v] of s.vault) if (now - v.ts > VAULT_MS) s.vault.delete(mid);
       for (const [t, list] of s.pending) {
         const keep = list.filter(x => now - x.ts < PENDING_TTL);
         if (keep.length) s.pending.set(t, keep); else s.pending.delete(t);
       }
       const idle = !s.sock && !s.connected && !s.linking && !s.booting && !s.replaced &&
-        !s.refs.size && !s.pending.size && !s.inflight.size && !getUser(s.uid).slots[s.kind];
+        !s.refs.size && !s.vault.size && !s.pending.size && !s.inflight.size && !getUser(s.uid).slots[s.kind];
       if (idle) { s.destroy(); SLOTS.delete(key); }
     }
     for (const [k, v] of AWAIT) if (now - (v.ts || 0) > 10 * 60000) AWAIT.delete(k);
